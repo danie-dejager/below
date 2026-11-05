@@ -78,10 +78,17 @@ pub struct LogicalInoItem {
     pub root: u64,
 }
 
+// Resolve backrefs against the commit roots instead of the current trees, which
+// avoids enabling the filesystem wide tree modification log. Results can be up
+// to one commit interval stale. Kernels without support fail with EINVAL.
+// Defined here rather than taken from btrfs_sys as it is newer than the headers
+// the bindings were generated from.
+pub const BTRFS_LOGICAL_INO_ARGS_COMMIT_ROOT: u64 = 1 << 1;
+
 pub fn logical_ino(
     fd: i32,
     logical: u64,
-    ignoring_offset: bool,
+    flags: u64,
     mut cb: impl FnMut(Result<&[LogicalInoItem]>),
 ) {
     let mut data = WithMemAfter::<btrfs_data_container, 4096>::new();
@@ -90,11 +97,7 @@ pub fn logical_ino(
         logical,
         size: data.total_size() as u64,
         reserved: Default::default(),
-        flags: if ignoring_offset {
-            BTRFS_LOGICAL_INO_ARGS_IGNORE_OFFSET as u64
-        } else {
-            0
-        },
+        flags,
         inodes: data.as_mut_ptr() as u64,
     };
     unsafe {
@@ -216,24 +219,18 @@ pub fn tree_search_cb(
         }
 
         let mut ptr = args.buf.as_ptr() as *const u8;
-        let mut last_search_header: *const btrfs_ioctl_search_header = std::ptr::null();
+        let mut min_key = SearchKey::MIN;
         for _ in 0..args.key.nr_items {
-            let search_header =
-                unsafe { get_and_move_typed::<btrfs_ioctl_search_header>(&mut ptr) };
-
-            let data = unsafe {
-                std::slice::from_raw_parts(
-                    get_and_move(&mut ptr, (*search_header).len as usize),
-                    (*search_header).len as usize,
-                )
+            // Headers are packed back to back after variable-length item
+            // data, so they are not necessarily 8-byte aligned.
+            let search_header = unsafe {
+                get_and_move_typed::<btrfs_ioctl_search_header>(&mut ptr).read_unaligned()
             };
-            last_search_header = search_header;
-            unsafe {
-                cb(&*search_header, data);
-            }
+            let len = search_header.len as usize;
+            let data = unsafe { std::slice::from_raw_parts(get_and_move(&mut ptr, len), len) };
+            min_key = SearchKey::from(&search_header).next();
+            cb(&search_header, data);
         }
-
-        let min_key = unsafe { SearchKey::from(&*last_search_header).next() };
 
         args.key.min_objectid = min_key.objectid;
         args.key.min_type = min_key.typ as u32;

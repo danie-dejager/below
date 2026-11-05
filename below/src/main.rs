@@ -56,18 +56,18 @@ use nix::sys::mman::MlockAllFlags;
 use nix::sys::mman::mlockall;
 use regex::Regex;
 use scopeguard::guard;
+use sd_notify::NotifyState;
 use serde::Serialize;
 use signal_hook::iterator::Signals;
 use slog::debug;
 use slog::error;
 use slog::warn;
-use tar::Archive;
 use tar::Builder as TarBuilder;
 use tempfile::TempDir;
 use tokio::runtime::Builder as TB;
 
 mod exitstat;
-#[cfg(test)]
+#[cfg(all(test, not(feature = "vmtest")))]
 mod test;
 mod watchdog;
 
@@ -82,6 +82,7 @@ use store::DataFrame;
 use store::Store;
 use store::advance::new_advance_local;
 use store::advance::new_advance_remote;
+use store::advance::new_advance_snapshots;
 use view::ViewState;
 
 open_source_shim!();
@@ -492,7 +493,7 @@ pub fn start_gpu_stats_thread_and_get_stats_receiver(
                         );
                         error!(
                             logger,
-                            "GPU stats collection backing off {:?} because of unrecoverable error: {:?}",
+                            "GPU stats collection backing off {:?} because of unrecoverable error: {:#}",
                             interval,
                             e
                         );
@@ -555,7 +556,7 @@ fn start_tc_stats_thread_and_get_stats_receiver(
                         );
                         error!(
                             logger,
-                            "TC stats collection backing off {:?} because of unrecoverable error: {:?}",
+                            "TC stats collection backing off {:?} because of unrecoverable error: {:#}",
                             interval,
                             e
                         );
@@ -930,32 +931,40 @@ fn real_main(init: init::InitToken) {
             let host = host.clone();
             let port = *port;
             let days_adjuster = yesterdays.clone();
-            let snapshot = snapshot.clone();
+            let snapshots = snapshot.iter().cloned().collect();
             run(
                 init,
                 debug,
                 below_config,
                 Service::Off,
                 |init, below_config, logger, errs| {
-                    let (host, snapshot) =
-                        commands::find_snapshot(init, source, host, snapshot, || {
-                            let timestamp = cliutil::system_time_from_date_and_adjuster(
-                                time.as_str(),
-                                days_adjuster.as_deref(),
-                            )?;
-                            Ok((timestamp, timestamp))
-                        })?;
-                    let (snapshot, _download) = commands::fetch_snapshot(init, snapshot)?;
-                    replay(
-                        logger,
-                        errs,
-                        time,
-                        below_config,
-                        host,
-                        port,
-                        days_adjuster,
-                        snapshot,
-                    )
+                    let timestamp = cliutil::system_time_from_date_and_adjuster(
+                        time.as_str(),
+                        days_adjuster.as_deref(),
+                    )?;
+                    let host = host
+                        .map(|host| remote_host::resolve_remote_host(&logger, host, timestamp))
+                        .transpose()?;
+                    // Replay shows a later sample within this without a warning.
+                    let margin = Duration::from_secs(cliutil::MISSING_SAMPLE_WARN_DURATION_S);
+                    let (host, snapshots) = commands::find_snapshots(
+                        init,
+                        source,
+                        host.clone(),
+                        snapshots,
+                        || Ok((timestamp, timestamp)),
+                        |time| {
+                            store_has_samples_before(
+                                &below_config.store_dir,
+                                host,
+                                port,
+                                time + margin,
+                            )
+                        },
+                    )?;
+                    let (snapshots, _downloads) =
+                        commands::fetch_snapshots(init, snapshots, &errs)?;
+                    replay(logger, errs, timestamp, below_config, host, port, snapshots)
                 },
             )
         }
@@ -1104,7 +1113,7 @@ fn real_main(init: init::InitToken) {
             let store_dir = below_config.store_dir.clone();
             let host = host.clone();
             let port = *port;
-            let snapshot = snapshot.clone();
+            let snapshots = snapshot.iter().cloned().collect();
             let cmd = cmd.clone();
             run(
                 init,
@@ -1112,8 +1121,12 @@ fn real_main(init: init::InitToken) {
                 below_config,
                 Service::Off,
                 |init, _below_config, logger, errs| {
-                    let (host, snapshot) =
-                        commands::find_snapshot(init, source, host, snapshot, || {
+                    let (host, snapshots) = commands::find_snapshots(
+                        init,
+                        source,
+                        host.clone(),
+                        snapshots,
+                        || {
                             let opts = cmd.general_opts();
                             cliutil::system_time_range_from_date_and_adjuster(
                                 opts.begin.as_str(),
@@ -1121,9 +1134,12 @@ fn real_main(init: init::InitToken) {
                                 opts.duration.as_deref(),
                                 opts.yesterdays.as_deref(),
                             )
-                        })?;
-                    let (snapshot, _download) = commands::fetch_snapshot(init, snapshot)?;
-                    dump::run(logger, errs, store_dir, host, port, snapshot, cmd)
+                        },
+                        |time| store_has_samples_before(&store_dir, host, port, time),
+                    )?;
+                    let (snapshots, _downloads) =
+                        commands::fetch_snapshots(init, snapshots, &errs)?;
+                    dump::run(logger, errs, store_dir, host, port, snapshots, cmd)
                 },
             )
         }
@@ -1194,39 +1210,43 @@ fn inspect(
     Ok(())
 }
 
+/// Whether the store `replay` and `dump` read by default, the local one or
+/// `host`'s, has samples at or before `time`. A store that rotated `time` out,
+/// was wiped since, or can't be read, e.g. because the host is down, has none.
+fn store_has_samples_before(
+    store_dir: &Path,
+    host: Option<String>,
+    port: Option<u16>,
+    time: SystemTime,
+) -> bool {
+    let sample = match host {
+        Some(host) => store::RemoteStore::new(host, port)
+            .and_then(|mut store| store.get_sample_at_timestamp(time, store::Direction::Reverse)),
+        // Reading a day the store lacks logs a warning, which the command
+        // repeats if it reads the store.
+        None => store::LocalStore::new(
+            slog::Logger::root(slog::Discard, slog::o!()),
+            store_dir.to_path_buf(),
+        )
+        .get_sample_at_timestamp(time, store::Direction::Reverse),
+    };
+    matches!(sample, Ok(Some(_)))
+}
+
 fn replay(
     logger: slog::Logger,
     errs: Receiver<Error>,
-    time: String,
+    timestamp: SystemTime,
     below_config: &BelowConfig,
     host: Option<String>,
     port: Option<u16>,
-    days_adjuster: Option<String>,
-    snapshot: Option<String>,
+    snapshots: Vec<String>,
 ) -> Result<()> {
-    let timestamp =
-        cliutil::system_time_from_date_and_adjuster(time.as_str(), days_adjuster.as_deref())?;
-
-    let mut advance = match (host, snapshot) {
-        (None, None) => {
-            new_advance_local(logger.clone(), below_config.store_dir.clone(), timestamp)
-        }
-        (Some(host), None) => {
-            let host = remote_host::resolve_remote_host(&logger, host, timestamp)?;
-            new_advance_remote(logger.clone(), host, port, timestamp)?
-        }
-        (None, Some(snapshot)) => {
-            let mut tarball =
-                Archive::new(fs::File::open(snapshot).context("Failed to open snapshot file")?);
-            let mut snapshot_dir = TempDir::with_prefix("snapshot_replay.")?.keep();
-            tarball.unpack(&snapshot_dir)?;
-            // Find and append the name of the original snapshot directory
-            for path in fs::read_dir(&snapshot_dir)? {
-                snapshot_dir.push(path?.file_name());
-            }
-            new_advance_local(logger.clone(), snapshot_dir, timestamp)
-        }
-        (Some(_), Some(_)) => {
+    let mut advance = match (host, snapshots.as_slice()) {
+        (None, []) => new_advance_local(logger.clone(), below_config.store_dir.clone(), timestamp),
+        (Some(host), []) => new_advance_remote(logger.clone(), host, port, timestamp)?,
+        (None, snapshots) => new_advance_snapshots(logger.clone(), snapshots, timestamp)?,
+        (Some(_), _) => {
             bail!("--host and --snapshot are incompatible options")
         }
     };
@@ -1360,6 +1380,7 @@ fn record(
             process_stack_trace_filter: below_config.process_stack_trace_filter,
             btrfs_samples: below_config.btrfs_samples,
             btrfs_min_pct: below_config.btrfs_min_pct,
+            btrfs_commit_root: below_config.btrfs_commit_root,
             cgroup_re,
             gpu_stats_receiver,
             tc_stats_receiver,
@@ -1415,6 +1436,7 @@ fn record(
             },
         );
 
+    let mut notified_ready = false;
     loop {
         if let Some(watchdog) = watchdog.as_ref() {
             watchdog.beat();
@@ -1457,6 +1479,14 @@ fn record(
                         data: DataFrame { sample: s },
                     })
                     .expect("Failed to send write task");
+                // Readiness means a sample was collected, not merely that the
+                // process started. A no-op when not run by systemd.
+                if !notified_ready {
+                    if let Err(e) = sd_notify::notify(false, &[NotifyState::Ready]) {
+                        warn!(logger, "Failed to notify systemd of readiness: {:#}", e);
+                    }
+                    notified_ready = true;
+                }
             }
             Err(e) => {
                 // Handle cgroupfs errors
@@ -1551,6 +1581,7 @@ fn live_local(
             process_stack_trace_filter: below_config.process_stack_trace_filter,
             btrfs_samples: below_config.btrfs_samples,
             btrfs_min_pct: below_config.btrfs_min_pct,
+            btrfs_commit_root: below_config.btrfs_commit_root,
             gpu_stats_receiver,
             cgroup_bpf,
             ..Default::default()
