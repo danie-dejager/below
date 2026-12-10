@@ -85,11 +85,19 @@ pub struct LogicalInoItem {
 // the bindings were generated from.
 pub const BTRFS_LOGICAL_INO_ARGS_COMMIT_ROOT: u64 = 1 << 1;
 
+/// The references to a logical address that LOGICAL_INO_V2 returned.
+pub struct LogicalInoRefs<'a> {
+    /// As many references as fit in the result buffer.
+    pub inodes: &'a [LogicalInoItem],
+    /// How many references did not fit.
+    pub missed: u32,
+}
+
 pub fn logical_ino(
     fd: i32,
     logical: u64,
     flags: u64,
-    mut cb: impl FnMut(Result<&[LogicalInoItem]>),
+    mut cb: impl FnMut(Result<LogicalInoRefs<'_>>),
 ) {
     let mut data = WithMemAfter::<btrfs_data_container, 4096>::new();
 
@@ -109,7 +117,11 @@ pub fn logical_ino(
                     // (the elements of btrfs_data_container val are u64).
                     (data.elem_cnt / 3) as usize,
                 );
-                cb(Ok(inodes));
+                cb(Ok(LogicalInoRefs {
+                    inodes,
+                    // Counted in u64s too.
+                    missed: data.elem_missed / 3,
+                }));
             }
             Err(err) => {
                 cb(Err(Error::SysError(err)));
@@ -240,9 +252,16 @@ pub fn tree_search_cb(
     Ok(())
 }
 
-pub fn find_root_backref(fd: i32, root_id: u64) -> Result<Option<(String, u64)>> {
-    // This is parent name and parent subvolume id.
-    let mut res: Option<(String, u64)> = None;
+/// Where a subvolume is linked: entry `name` in directory `dirid` of subvolume
+/// `parent_root`.
+pub struct RootBackref {
+    pub parent_root: u64,
+    pub dirid: u64,
+    pub name: String,
+}
+
+pub fn find_root_backref(fd: i32, root_id: u64) -> Result<Option<RootBackref>> {
+    let mut res = None;
     tree_search_cb(
         fd,
         BTRFS_ROOT_TREE_OBJECTID as u64,
@@ -251,13 +270,13 @@ pub fn find_root_backref(fd: i32, root_id: u64) -> Result<Option<(String, u64)>>
             if sh.type_ == BTRFS_ROOT_BACKREF_KEY {
                 let mut data_ptr = data.as_ptr();
                 let root_ref = unsafe { get_and_move_typed::<btrfs_root_ref>(&mut data_ptr) };
-                let name = unsafe {
-                    std::str::from_utf8_unchecked(std::slice::from_raw_parts(
-                        data_ptr,
-                        (*root_ref).name_len as usize,
-                    ))
-                };
-                res = Some((name.to_owned(), sh.offset));
+                let name =
+                    unsafe { std::slice::from_raw_parts(data_ptr, (*root_ref).name_len as usize) };
+                res = Some(RootBackref {
+                    parent_root: sh.offset,
+                    dirid: unsafe { (*root_ref).dirid },
+                    name: String::from_utf8_lossy(name).into_owned(),
+                });
             };
         },
     )?;

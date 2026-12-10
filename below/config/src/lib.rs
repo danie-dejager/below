@@ -14,6 +14,7 @@
 
 #![deny(clippy::all)]
 
+use std::fmt;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
@@ -23,7 +24,9 @@ use anyhow::Result;
 use anyhow::bail;
 pub use procfs::ProcessStackTraceFilter;
 use serde::Deserialize;
+use serde::Deserializer;
 use serde::Serialize;
+use serde::de;
 
 #[cfg(test)]
 mod test;
@@ -45,7 +48,18 @@ pub struct BelowConfig {
     pub enable_gpu_stats: bool,
     pub use_rgpu_for_gpu_stats: bool,
     pub enable_btrfs_stats: bool,
+    /// How many btrfs samples to estimate usage from. They are spread over
+    /// the last 6 intervals: each interval takes a sixth of them, and usage is
+    /// estimated from those of the last 6 intervals together.
     pub btrfs_samples: u64,
+    /// If non-zero, take enough btrfs samples that each one stands for at
+    /// most this many bytes of allocated space, with
+    /// `btrfs_samples` as the minimum. Either a number of bytes or a size
+    /// with a binary unit, e.g. "32MiB". The number of samples grows with the
+    /// allocated space (1 TiB at "32MiB" takes 32768), and so does the number
+    /// of paths stored per sample unless limited with `btrfs_min_pct`.
+    #[serde(deserialize_with = "deserialize_size")]
+    pub btrfs_samples_auto_resolution: u64,
     pub btrfs_min_pct: f64,
     pub btrfs_commit_root: btrfs::CommitRootMode,
     pub enable_ethtool_stats: bool,
@@ -74,6 +88,7 @@ impl Default for BelowConfig {
             use_rgpu_for_gpu_stats: true,
             enable_btrfs_stats: false,
             btrfs_samples: btrfs::DEFAULT_SAMPLES,
+            btrfs_samples_auto_resolution: btrfs::DEFAULT_SAMPLES_AUTO_RESOLUTION,
             btrfs_min_pct: btrfs::DEFAULT_MIN_PCT,
             btrfs_commit_root: Default::default(),
             enable_ethtool_stats: false,
@@ -120,4 +135,52 @@ impl BelowConfig {
             }
         }
     }
+}
+
+/// Deserializes a number of bytes given either as an integer or as a string
+/// accepted by `parse_size`.
+fn deserialize_size<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<u64, D::Error> {
+    struct SizeVisitor;
+
+    impl de::Visitor<'_> for SizeVisitor {
+        type Value = u64;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a number of bytes or a size such as \"32MiB\"")
+        }
+
+        fn visit_u64<E: de::Error>(self, bytes: u64) -> std::result::Result<u64, E> {
+            Ok(bytes)
+        }
+
+        fn visit_i64<E: de::Error>(self, bytes: i64) -> std::result::Result<u64, E> {
+            u64::try_from(bytes).map_err(|_| E::invalid_value(de::Unexpected::Signed(bytes), &self))
+        }
+
+        fn visit_str<E: de::Error>(self, size: &str) -> std::result::Result<u64, E> {
+            parse_size(size).ok_or_else(|| E::invalid_value(de::Unexpected::Str(size), &self))
+        }
+    }
+
+    deserializer.deserialize_any(SizeVisitor)
+}
+
+/// Parses sizes such as "512", "32M" or "32MiB". All units are binary.
+fn parse_size(size: &str) -> Option<u64> {
+    let size = size.trim();
+    let digits = size
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(size.len());
+    let (number, unit) = size.split_at(digits);
+    let shift = match unit.trim_start() {
+        "" | "B" => 0,
+        "K" | "KiB" => 10,
+        "M" | "MiB" => 20,
+        "G" | "GiB" => 30,
+        "T" | "TiB" => 40,
+        _ => return None,
+    };
+    number.parse::<u64>().ok()?.checked_mul(1u64 << shift)
 }
